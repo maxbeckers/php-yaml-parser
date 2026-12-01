@@ -9,6 +9,8 @@ use MaxBeckers\YamlParser\Node\NodeMetadata;
  * ParsingConfig::preserveMetadata is enabled. Mirrors the shape of the
  * actually-parsed value tree (scalars, mappings, sequences) without
  * depending on any AST node classes.
+ *
+ * @internal
  */
 final class MetadataNode
 {

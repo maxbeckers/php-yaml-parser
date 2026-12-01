@@ -5,6 +5,9 @@ namespace MaxBeckers\YamlParser\Node;
 use MaxBeckers\YamlParser\Exception\YamlDumperException;
 use MaxBeckers\YamlParser\Format\Style;
 
+/**
+ * @internal
+ */
 final class NodeProperties
 {
     public static function validate(?string $tag, ?string $anchor): void

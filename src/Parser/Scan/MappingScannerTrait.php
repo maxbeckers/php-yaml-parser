@@ -19,6 +19,8 @@ use MaxBeckers\YamlParser\Node\YamlNode;
  * This trait is an internal implementation detail of the scanner-parser and
  * is not part of the public API. It operates directly on the scan state
  * declared by ScanParser ($pos, $line, $yaml, ...).
+ *
+ * @internal
  */
 trait MappingScannerTrait
 {

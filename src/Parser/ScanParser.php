@@ -29,6 +29,8 @@ use MaxBeckers\YamlParser\Tag\TagRegistry;
  *
  * Unsupported constructs are reported explicitly so the direct parser can
  * stay small, fast, and predictable.
+ *
+ * @internal
  */
 final class ScanParser
 {

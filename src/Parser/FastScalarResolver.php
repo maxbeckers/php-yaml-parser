@@ -4,6 +4,9 @@ namespace MaxBeckers\YamlParser\Parser;
 
 use MaxBeckers\YamlParser\Format\Version;
 
+/**
+ * @internal
+ */
 final class FastScalarResolver
 {
     private static array $boolMap11 = ['true' => true, 'false' => false, 'yes' => true, 'no' => false, 'on' => true, 'off' => false];
