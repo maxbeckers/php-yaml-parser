@@ -7,7 +7,13 @@ use MaxBeckers\YamlParser\Exception\LexerException;
 use MaxBeckers\YamlParser\Exception\ParserException;
 use MaxBeckers\YamlParser\Exception\ParserException as YamlParserParserException;
 use MaxBeckers\YamlParser\Metadata\MetadataNode;
+use MaxBeckers\YamlParser\Node\DocumentNode;
+use MaxBeckers\YamlParser\Node\MappingNode;
 use MaxBeckers\YamlParser\Node\NodeMetadata;
+use MaxBeckers\YamlParser\Node\ScalarNode;
+use MaxBeckers\YamlParser\Node\SequenceNode;
+use MaxBeckers\YamlParser\Node\StreamNode;
+use MaxBeckers\YamlParser\Node\YamlNode;
 use MaxBeckers\YamlParser\Parser\Scan\AnchorAliasTagScannerTrait;
 use MaxBeckers\YamlParser\Parser\Scan\BlockScalarScannerTrait;
 use MaxBeckers\YamlParser\Parser\Scan\MappingScannerTrait;
@@ -36,6 +42,8 @@ final class ScanParser
     public const ANCHOR_MARKER = '__yaml_anchor__';
     public const ANCHOR_VALUE_MARKER = '__yaml_anchor_value__';
 
+    private const TRIM_CHARACTERS = " \t\n\r\0\x0B";
+
     private int $pos = 0;
     private int $len;
     private int $line = 1;
@@ -56,8 +64,14 @@ final class ScanParser
     private ?string $pendingAnchorForMetadata = null;
     private ?string $pendingTagForMetadata = null;
     private ?NodeMetadata $pendingFirstKeyMetadataForMappingBody = null;
+    private ?YamlNode $lastGraphNode = null;
+    private readonly bool $captureNodeDetails;
     /** @var array<int, MetadataNode|null> */
     private array $documentMetadataTrees = [];
+    /** @var list<DocumentNode> */
+    private array $graphDocuments = [];
+    /** @var list<string> */
+    private array $pendingGraphDirectives = [];
     private bool $hasAnchorsOrAliases = false;
     /** @var array<string, mixed> */
     private array $anchors = [];
@@ -77,9 +91,11 @@ final class ScanParser
         bool $strictMode = true,
         private readonly bool $preferPlainArrays = false,
         private readonly bool $captureMetadata = false,
+        private readonly bool $captureGraph = false,
         private readonly ?TagRegistry $tagRegistry = null,
     ) {
         $this->len = strlen($yaml);
+        $this->captureNodeDetails = $captureMetadata || $captureGraph;
         $this->version = $version;
         $this->maxDepth = $maxDepth;
         $this->strictMode = $strictMode;
@@ -87,6 +103,10 @@ final class ScanParser
 
     public function parseDocuments(): mixed
     {
+        if ($this->strictMode && ($offset = strpos($this->yaml, "\x0C")) !== false) {
+            throw new LexerException("Invalid form feed at byte offset {$offset}.");
+        }
+
         $documents = [];
 
         if ($this->len >= 3 && str_starts_with($this->yaml, "\xEF\xBB\xBF")) {
@@ -148,6 +168,7 @@ final class ScanParser
                         $blockScalarLine = $this->line;
                         $blockScalarCol = $this->columnAt($this->pos);
                         $documents[] = $this->parseTopLevelBlockScalar();
+                        $this->appendGraphDocument($documents[array_key_last($documents)]);
                         if ($this->captureMetadata) {
                             $this->documentMetadataTrees[] = MetadataNode::scalar(
                                 new NodeMetadata(line: $blockScalarLine, column: $blockScalarCol),
@@ -155,6 +176,7 @@ final class ScanParser
                         }
                     } else {
                         $documents[] = $this->parseNode(0);
+                        $this->appendGraphDocument($documents[array_key_last($documents)]);
                         if ($this->captureMetadata) {
                             $this->documentMetadataTrees[] = $this->lastNodeMetadataTree;
                         }
@@ -172,6 +194,10 @@ final class ScanParser
 
                 if ($this->pos >= $this->len || $this->isDocMarker('...')) {
                     $documents[] = null;
+                    if ($this->captureGraph) {
+                        $this->lastGraphNode = new ScalarNode(null);
+                    }
+                    $this->appendGraphDocument(null);
                     if ($this->captureMetadata) {
                         $this->documentMetadataTrees[] = MetadataNode::scalar(null);
                     }
@@ -186,6 +212,7 @@ final class ScanParser
                 }
 
                 $documents[] = $this->parseTopLevelNode();
+                $this->appendGraphDocument($documents[array_key_last($documents)]);
                 if ($this->captureMetadata) {
                     $this->documentMetadataTrees[] = $this->lastNodeMetadataTree;
                 }
@@ -240,6 +267,7 @@ final class ScanParser
 
             $this->lastWasDocumentEnd = false;
             $documents[] = $this->parseTopLevelNode();
+            $this->appendGraphDocument($documents[array_key_last($documents)]);
             if ($this->captureMetadata) {
                 $this->documentMetadataTrees[] = $this->lastNodeMetadataTree;
             }
@@ -286,6 +314,206 @@ final class ScanParser
     public function hasAnchorsOrAliases(): bool
     {
         return $this->hasAnchorsOrAliases;
+    }
+
+    public function getGraphStream(): StreamNode
+    {
+        if (!$this->captureGraph) {
+            throw new \LogicException('Graph capture is not enabled.');
+        }
+
+        return new StreamNode($this->graphDocuments);
+    }
+
+    private function appendGraphDocument(mixed $value): void
+    {
+        if (!$this->captureGraph) {
+            return;
+        }
+
+        $root = $this->lastGraphNode ?? $this->graphNodeFromValue($value);
+        $this->graphDocuments[] = new DocumentNode($root, $this->pendingGraphDirectives);
+        $this->pendingGraphDirectives = [];
+    }
+
+    private function graphNodeFromValue(mixed $value): YamlNode
+    {
+        if ($value instanceof YamlNode) {
+            return $value;
+        }
+        if ($value instanceof \ArrayObject) {
+            return array_is_list($value->getArrayCopy())
+                ? new SequenceNode(array_map(fn (mixed $item): YamlNode => $this->graphNodeFromValue($item), $value->getArrayCopy()))
+                : new MappingNode(array_map(
+                    fn (int|string $key, mixed $item): array => [new ScalarNode((string) $key), $this->graphNodeFromValue($item)],
+                    array_keys($value->getArrayCopy()),
+                    array_values($value->getArrayCopy()),
+                ));
+        }
+        if (is_array($value)) {
+            return array_is_list($value)
+                ? new SequenceNode(array_map(fn (mixed $item): YamlNode => $this->graphNodeFromValue($item), $value))
+                : new MappingNode(array_map(
+                    fn (int|string $key, mixed $item): array => [new ScalarNode((string) $key), $this->graphNodeFromValue($item)],
+                    array_keys($value),
+                    array_values($value),
+                ));
+        }
+
+        return new ScalarNode($value);
+    }
+
+    private function graphPlainKey(string $value): ScalarNode
+    {
+        if ($value === '<<') {
+            return new ScalarNode($value, '!!merge', sourceValue: $value);
+        }
+
+        return new ScalarNode($this->resolveScalar($value), sourceValue: $value);
+    }
+
+    private function aliasNameLength(int $start, bool $mappingKey = false): int
+    {
+        $length = strcspn($this->yaml, " \t\r\n,{}[]", $start);
+        if ($mappingKey) {
+            $alias = substr($this->yaml, $start, $length);
+            $colon = strpos($alias, ':');
+            if ($colon !== false) {
+                $afterColon = $this->yaml[$start + $colon + 1] ?? '';
+                $mappingIndicators = [' ', "\t", "\n", "\r", ''];
+                if ($this->flowDepth > 0) {
+                    $mappingIndicators[] = ',';
+                    $mappingIndicators[] = '}';
+                    $mappingIndicators[] = ']';
+                }
+                if (in_array($afterColon, $mappingIndicators, true)) {
+                    return $colon;
+                }
+            }
+        }
+
+        return $length;
+    }
+
+    private function withGraphProperties(YamlNode $node, ?string $tag = null, ?string $anchor = null): YamlNode
+    {
+        if ($node instanceof ScalarNode) {
+            return new ScalarNode($node->value, $tag ?? $node->tag(), $anchor ?? $node->anchor(), $node->style, $node->sourceValue);
+        }
+        if ($node instanceof SequenceNode) {
+            return new SequenceNode($node->items, $tag ?? $node->tag(), $anchor ?? $node->anchor(), $node->style);
+        }
+        if ($node instanceof MappingNode) {
+            return new MappingNode($node->pairs, $tag ?? $node->tag(), $anchor ?? $node->anchor(), $node->style);
+        }
+        if ($tag !== null || $anchor !== null) {
+            throw new ParserException('Tags and anchors on aliases cannot be represented in the parser graph.');
+        }
+
+        return $node;
+    }
+
+    private function withGraphPropertiesOnImplicitMappingKey(
+        YamlNode $node,
+        ?string $tag,
+        ?string $anchor,
+        bool $propertyAndKeyShareLine,
+    ): YamlNode {
+        if (!$propertyAndKeyShareLine || !$node instanceof MappingNode || $node->pairs === []) {
+            return $this->withGraphProperties($node, $tag, $anchor);
+        }
+
+        [$key, $value] = $node->pairs[0];
+        $pairs = $node->pairs;
+        $pairs[0] = [$this->withGraphProperties($key, $tag, $anchor), $value];
+
+        return new MappingNode($pairs, $node->tag(), $node->anchor(), $node->style);
+    }
+
+    private function isInlineMappingKeyAhead(int $pos): bool
+    {
+        while ($pos < $this->len) {
+            $indicator = $this->yaml[$pos];
+            if ($indicator !== '&' && $indicator !== '!') {
+                break;
+            }
+            if ($indicator === '!' && ($this->yaml[$pos + 1] ?? '') === '<') {
+                $close = strpos($this->yaml, '>', $pos + 2);
+                if ($close === false) {
+                    return false;
+                }
+                $pos = $close + 1;
+            } else {
+                $pos++;
+                $pos += strcspn($this->yaml, " \t\r\n", $pos);
+            }
+            $pos += strspn($this->yaml, " \t", $pos);
+        }
+
+        $quote = null;
+        $escaped = false;
+        $depth = 0;
+        for (; $pos < $this->len && $this->yaml[$pos] !== "\n" && $this->yaml[$pos] !== "\r"; $pos++) {
+            $character = $this->yaml[$pos];
+            if ($quote === '"') {
+                if ($escaped) {
+                    $escaped = false;
+
+                    continue;
+                }
+                if ($character === '\\') {
+                    $escaped = true;
+
+                    continue;
+                }
+                if ($character === '"') {
+                    $quote = null;
+                }
+
+                continue;
+            }
+            if ($quote === "'") {
+                if ($character === "'" && ($this->yaml[$pos + 1] ?? '') === "'") {
+                    $pos++;
+
+                    continue;
+                }
+                if ($character === "'") {
+                    $quote = null;
+                }
+
+                continue;
+            }
+            if ($character === "'" || $character === '"') {
+                $quote = $character;
+
+                continue;
+            }
+            if ($this->flowDepth > 0 && $depth === 0 && str_contains(',]}', $character)) {
+                return false;
+            }
+            if ($character === '[' || $character === '{') {
+                $depth++;
+
+                continue;
+            }
+            if ($character === ']' || $character === '}') {
+                $depth--;
+
+                continue;
+            }
+            if ($character === ':' && $depth === 0) {
+                if ($this->flowDepth === 0) {
+                    return $this->isBlockValueIndicator($pos);
+                }
+
+                $afterColon = $this->yaml[$pos + 1] ?? '';
+
+                return in_array($afterColon, [' ', "\t", "\n", "\r", '', ',', '}', ']'], true);
+            }
+        }
+
+        return false;
     }
 
     private function metadataForLastParsedValue(int $fallbackLine, int $fallbackColumn): MetadataNode
@@ -335,42 +563,61 @@ final class ScanParser
         return $this->parseNode($indent);
     }
 
-    /**
-     * Parse a YAML node.
-     *
-     * @param int $indent column of the first character (spaces before it)
-     */
-    private function parseNode(int $indent, ?int $nodeCol = null): mixed
+    private function parseTrackedNode(int $indent, ?int $nodeCol): mixed
     {
-        if (!$this->captureMetadata) {
-            return $this->parseNodeCore($indent, $nodeCol);
-        }
-
+        $startPos = $this->pos;
         $startLine = $this->line;
-        $startCol = $nodeCol ?? $this->columnAt($this->pos);
+        $startCol = $this->captureMetadata ? ($nodeCol ?? $this->columnAt($this->pos)) : 0;
         $this->pendingAnchorForMetadata = null;
         $this->pendingTagForMetadata = null;
         $this->lastNodeMetadataTree = null;
+        $this->lastGraphNode = null;
 
-        $value = $this->parseNodeCore($indent, $nodeCol);
+        $value = $this->parseNode($indent, $nodeCol, false);
 
+        if ($this->captureGraph && $this->lastGraphNode === null) {
+            $this->lastGraphNode = $this->graphNodeFromValue($value);
+        }
+        if ($this->captureGraph && $this->lastGraphNode instanceof ScalarNode) {
+            $scalar = $this->lastGraphNode;
+            $this->lastGraphNode = new ScalarNode(
+                $scalar->value,
+                $scalar->tag(),
+                $scalar->anchor(),
+                $scalar->style,
+                $scalar->sourceValue ?? substr($this->yaml, $startPos, $this->pos - $startPos),
+            );
+        }
+        $graphNode = $this->lastGraphNode;
         $childTree = $this->lastNodeMetadataTree;
-        $ownMeta = new NodeMetadata(
-            tag: $this->pendingTagForMetadata,
-            anchor: $this->pendingAnchorForMetadata,
-            alias: $childTree?->getOwnMetadata()?->getAlias(),
-            line: $startLine,
-            column: $startCol,
-        );
-        $this->lastNodeMetadataTree = $childTree !== null
-            ? $childTree->withOwnMetadata($ownMeta)
-            : MetadataNode::scalar($ownMeta);
+        if ($this->captureMetadata) {
+            $ownMeta = new NodeMetadata(
+                tag: $this->pendingTagForMetadata,
+                anchor: $this->pendingAnchorForMetadata,
+                alias: $childTree?->getOwnMetadata()?->getAlias(),
+                line: $startLine,
+                column: $startCol,
+            );
+            $this->lastNodeMetadataTree = $childTree !== null
+                ? $childTree->withOwnMetadata($ownMeta)
+                : MetadataNode::scalar($ownMeta);
+        }
+        if ($this->captureGraph) {
+            $this->lastGraphNode = $graphNode;
+        }
 
         return $value;
     }
 
-    private function parseNodeCore(int $indent, ?int $nodeCol = null): mixed
+    /**
+     * @param int $indent column of the first character (spaces before it)
+     */
+    private function parseNode(int $indent, ?int $nodeCol = null, bool $captureTracking = true): mixed
     {
+        if ($captureTracking && $this->captureNodeDetails) {
+            return $this->parseTrackedNode($indent, $nodeCol);
+        }
+
         if ($this->pos >= $this->len) {
             return null;
         }
@@ -391,6 +638,30 @@ final class ScanParser
                 return $this->parseTaggedNode($indent, $nodeCol);
             }
             if ($c === '*') {
+                if ($this->flowDepth === 0) {
+                    $aliasNameStart = $this->pos + 1;
+                    $aliasLength = $this->aliasNameLength($aliasNameStart, true);
+                    $afterAlias = $aliasNameStart + $aliasLength;
+                    $afterAlias += strspn($this->yaml, " \t", $afterAlias);
+                    $next = $this->yaml[$afterAlias + 1] ?? '';
+                    if ($aliasLength > 0
+                        && ($this->yaml[$afterAlias] ?? '') === ':'
+                        && in_array($next, [' ', "\t", "\n", "\r", ''], true)
+                    ) {
+                        $alias = $this->parseAliasNode(true);
+                        $aliasNode = $this->lastGraphNode;
+                        $this->pos = $afterAlias + 1;
+                        $this->skipSpaces();
+
+                        return $this->parseBlockMappingBody(
+                            $indent,
+                            $this->flowKeyToString($alias),
+                            $this->captureGraph && $aliasNode instanceof YamlNode ? $aliasNode : null,
+                            false,
+                        );
+                    }
+                }
+
                 return $this->parseAliasNode();
             }
             if ($c === '[') {
@@ -400,10 +671,20 @@ final class ScanParser
                 return $this->parseFlowCollectionNode($indent);
             }
             if ($c === '|') {
-                return $this->parseLiteralBlock($indent);
+                $value = $this->parseLiteralBlock($indent);
+                if ($this->captureGraph) {
+                    $this->lastGraphNode = new ScalarNode($value, sourceValue: $value);
+                }
+
+                return $value;
             }
             if ($c === '>') {
-                return $this->parseFoldedBlock($indent);
+                $value = $this->parseFoldedBlock($indent);
+                if ($this->captureGraph) {
+                    $this->lastGraphNode = new ScalarNode($value, sourceValue: $value);
+                }
+
+                return $value;
             }
             if ($c === "'") {
                 return $this->parseSingleQuotedScalarOrMapping($indent);
@@ -447,11 +728,16 @@ final class ScanParser
                 $this->pos++;
                 $this->skipSpaces();
 
-                return $this->parseBlockMappingBody($indent, 'null');
+                return $this->parseBlockMappingBody(
+                    $indent,
+                    'null',
+                    $this->captureGraph ? new ScalarNode(null) : null,
+                    false,
+                );
             }
         }
 
-        if ($c === ':' && $this->flowDepth > 0) {
+        if ($c === ':' && $this->flowDepth > 0 && !$this->suppressFlowPairKey) {
             $afterColon = $this->pos + 1 < $this->len ? $this->yaml[$this->pos + 1] : '';
             if ($afterColon === ' ' || $afterColon === "\t" || $afterColon === "\n" || $afterColon === "\r" || $afterColon === '' || $afterColon === ',' || $afterColon === '}' || $afterColon === ']') {
                 $this->pos++;
@@ -459,8 +745,17 @@ final class ScanParser
                 $c2 = $this->yaml[$this->pos] ?? '';
                 if ($c2 === ']' || $c2 === '}' || $c2 === ',') {
                     $value = null;
+                    $valueGraph = $this->captureGraph ? new ScalarNode(null) : null;
                 } else {
                     $value = $this->parseNode($indent);
+                    $valueGraph = $this->captureGraph
+                        ? ($this->lastGraphNode ?? $this->graphNodeFromValue($value))
+                        : null;
+                }
+                if ($this->captureGraph) {
+                    $this->lastGraphNode = new MappingNode([
+                        [new ScalarNode(null), $valueGraph ?? new ScalarNode(null)],
+                    ]);
                 }
 
                 return ['null' => $value];
@@ -473,15 +768,14 @@ final class ScanParser
                 if ($this->flowDepth > 0) {
                     throw new ParserException("Dash cannot be used as a value in flow context at line {$this->line}");
                 }
-                $lineStart = strrpos(substr($this->yaml, 0, $this->pos), "\n");
-                $actualCol = ($lineStart === false) ? $this->pos : ($this->pos - $lineStart - 1);
+                $actualCol = $this->columnAt($this->pos);
 
                 return $this->parseBlockSequence($actualCol);
             }
         }
 
         $keyStartLineForMeta = $this->line;
-        $keyStartColForMeta = $this->columnAt($this->pos);
+        $keyStartColForMeta = $this->captureMetadata ? $this->columnAt($this->pos) : 0;
         $scalar = $this->readPlainScalar($indent);
 
         if ($scalar === '' && $this->flowDepth === 0) {
@@ -489,7 +783,10 @@ final class ScanParser
         }
 
         $this->skipSpaces();
-        if ($this->pos < $this->len && $this->yaml[$this->pos] === ':') {
+        if ((!$this->suppressFlowPairKey || $this->flowDepth === 0)
+            && $this->pos < $this->len
+            && $this->yaml[$this->pos] === ':'
+        ) {
             $afterColon = $this->pos + 1 < $this->len ? $this->yaml[$this->pos + 1] : '';
             if ($afterColon === ' ' || $afterColon === "\t" || $afterColon === "\n" || $afterColon === "\r" || $afterColon === ''
                 || ($this->flowDepth > 0 && ($afterColon === ',' || $afterColon === '}' || $afterColon === ']'))
@@ -509,15 +806,29 @@ final class ScanParser
                     $this->pos++;
                     $this->skipSpaces();
 
-                    return $this->parseBlockMappingBody($indent, $scalar);
+                    return $this->parseBlockMappingBody(
+                        $indent,
+                        $scalar,
+                        $this->captureGraph ? $this->graphPlainKey($scalar) : null,
+                        $scalar === '<<',
+                    );
                 }
                 $this->pos++;
                 $this->skipFlowWhitespace();
                 $c2 = $this->yaml[$this->pos] ?? '';
                 if ($c2 === '}' || $c2 === ',' || $c2 === ']') {
                     $value = null;
+                    $valueGraph = $this->captureGraph ? new ScalarNode(null) : null;
                 } else {
                     $value = $this->parseNode($indent);
+                    $valueGraph = $this->captureGraph
+                        ? ($this->lastGraphNode ?? $this->graphNodeFromValue($value))
+                        : null;
+                }
+                if ($this->captureGraph) {
+                    $this->lastGraphNode = new MappingNode([
+                        [new ScalarNode($scalar), $valueGraph ?? new ScalarNode(null)],
+                    ]);
                 }
 
                 return [$scalar => $value];
@@ -525,7 +836,12 @@ final class ScanParser
             }
         }
 
-        return $this->resolveScalar($scalar);
+        $resolvedScalar = $this->resolveScalar($scalar);
+        if ($this->captureGraph) {
+            $this->lastGraphNode = new ScalarNode($resolvedScalar, sourceValue: $scalar);
+        }
+
+        return $resolvedScalar;
     }
 
     private function parseDirectiveLine(): void
@@ -569,6 +885,9 @@ final class ScanParser
             if (preg_match('/^%(YAML|TAG)\s/i', $directivePart) === 1) {
                 throw new LexerException("Invalid directive format in line {$this->line}, column 0");
             }
+        }
+        if ($this->captureGraph && $directiveRecognized) {
+            $this->pendingGraphDirectives[] = trim($directivePart, self::TRIM_CHARACTERS);
         }
 
         $this->pos = $lineEnd;
@@ -681,8 +1000,7 @@ final class ScanParser
      */
     private function lineHasMappingIndicatorBeforeCursor(): bool
     {
-        $lineStart = strrpos(substr($this->yaml, 0, $this->pos), "\n");
-        $lineStart = $lineStart === false ? 0 : $lineStart + 1;
+        $lineStart = $this->pos - $this->columnAt($this->pos);
         $prefix = substr($this->yaml, $lineStart, $this->pos - $lineStart);
 
         return str_contains($prefix, ':');
@@ -825,7 +1143,12 @@ final class ScanParser
      */
     private function columnAt(int $pos): int
     {
-        $lineStart = strrpos(substr($this->yaml, 0, $pos), "\n");
+        if ($pos === 0) {
+            return 0;
+        }
+
+        // A negative offset bounds the search before $pos without copying the input prefix.
+        $lineStart = strrpos($this->yaml, "\n", $pos - $this->len - 1);
 
         return $lineStart === false ? $pos : $pos - $lineStart - 1;
     }

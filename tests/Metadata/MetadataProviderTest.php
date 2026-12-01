@@ -36,6 +36,33 @@ YAML;
         $this->assertSame(3, $firstItemMetadata->getLine());
         $this->assertSame(4, $firstItemMetadata->getColumn());
     }
+
+    public function testArrayPathsHandleDottedKeysAndIntegerMappingKeys(): void
+    {
+        $yaml = <<<'YAML'
+"key.with.dots":
+  0:
+    "nested.key": value
+YAML;
+
+        foreach ([false, true] as $returnPlainArrays) {
+            $parser = new YamlParser(
+                config: new ParsingConfig(
+                    preserveMetadata: true,
+                    returnPlainArrays: $returnPlainArrays,
+                ),
+            );
+            $value = $parser->parse($yaml);
+            $provider = $parser->getMetadataProvider();
+            $path = ['key.with.dots', 0, 'nested.key'];
+
+            $this->assertSame('value', $provider->getValueWithMetadata($value, $path)->getValue());
+            $this->assertNotNull($provider->getMetadata($path));
+            $this->assertSame('scalar', $provider->getNodeKind($path));
+            $this->assertSame('mapping', $provider->getNodeKind(['key.with.dots', 0]));
+        }
+    }
+
     public function testGetValueWithMetadataSupportsArrayObjectAndPlainArrays(): void
     {
         $yaml = <<<'YAML'

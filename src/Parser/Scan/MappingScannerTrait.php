@@ -6,7 +6,10 @@ use MaxBeckers\YamlParser\Exception\LexerException;
 use MaxBeckers\YamlParser\Exception\ParserException;
 use MaxBeckers\YamlParser\Exception\ResolverException;
 use MaxBeckers\YamlParser\Metadata\MetadataNode;
+use MaxBeckers\YamlParser\Node\MappingNode;
 use MaxBeckers\YamlParser\Node\NodeMetadata;
+use MaxBeckers\YamlParser\Node\ScalarNode;
+use MaxBeckers\YamlParser\Node\YamlNode;
 
 /**
  * Internal parser module composed into ScanParser.
@@ -22,10 +25,15 @@ trait MappingScannerTrait
     /**
      * Parse a block mapping, given the first key already consumed and ': ' skipped.
      */
-    private function parseBlockMappingBody(int $indent, string $firstKey): array
-    {
+    private function parseBlockMappingBody(
+        int $indent,
+        string $firstKey,
+        ?YamlNode $firstKeyGraph = null,
+        ?bool $firstKeyIsMerge = null,
+    ): array {
         $mapping = [];
         $mappingMeta = [];
+        $mappingGraph = [];
         $keyMeta = null;
         $mappingOwnMeta = null;
 
@@ -36,8 +44,14 @@ trait MappingScannerTrait
         }
 
         $key = $firstKey;
+        $currentKeyGraph = $firstKeyGraph;
+        $currentKeyIsMerge = $firstKeyIsMerge ?? ($firstKey === '<<');
 
         while (true) {
+            if ($this->captureGraph) {
+                $this->lastGraphNode = null;
+            }
+            $valueGraph = null;
             if ($this->captureMetadata) {
                 $this->lastNodeMetadataTree = null;
                 $valueLine = $this->line;
@@ -66,6 +80,9 @@ trait MappingScannerTrait
                         } else {
                             $this->pos += $nextIndent;
                             $value = $nextIsSequence ? $this->parseBlockSequence($nextIndent) : $this->parseNode($nextIndent);
+                            if ($this->captureGraph) {
+                                $valueGraph = $this->lastGraphNode ?? $this->graphNodeFromValue($value);
+                            }
                             if ($nextIsSequence && !$this->isAtLineStart()) {
                                 $this->skipInlineComment();
                                 if (!$this->isAtLineStart() && $this->pos < $this->len) {
@@ -92,6 +109,9 @@ trait MappingScannerTrait
                     }
 
                     $value = $this->parseNode($indent);
+                    if ($this->captureGraph) {
+                        $valueGraph = $this->lastGraphNode ?? $this->graphNodeFromValue($value);
+                    }
                     if ($this->strictMode && is_array($value)) {
                         $first = $this->yaml[$valueStart] ?? '';
                         if (!in_array($first, ['[', '{', '&', '!', '\'', '"', '|', '>', '*', '-', '?'], true)) {
@@ -108,8 +128,16 @@ trait MappingScannerTrait
             if ($this->captureMetadata) {
                 $this->captureMappingEntryMetadata($mappingMeta, $key, $keyMeta, $valueLine, $valueColumn);
             }
+            $isMergeKey = $key === '<<' && $currentKeyIsMerge;
+            if ($this->captureGraph) {
+                $mappingGraph[] = [
+                    $currentKeyGraph ?? $this->graphPlainKey((string) $key),
+                    $valueGraph ?? $this->graphNodeFromValue($value),
+                ];
+                $currentKeyGraph = null;
+            }
 
-            if ($key === '<<') {
+            if ($isMergeKey) {
                 $this->mergeIntoMapping($mapping, $value);
             } else {
                 $mapping[$key] = $value;
@@ -210,6 +238,7 @@ trait MappingScannerTrait
             }
 
             $anchorName = null;
+            $nextKeyIsMerge = false;
             if ($c === '&') {
                 $this->pos++;
                 $end = strcspn($this->yaml, " \t\r\n,{}[]", $this->pos);
@@ -237,23 +266,81 @@ trait MappingScannerTrait
             if ($this->captureMetadata) {
                 $keyMeta = new NodeMetadata(line: $this->line, column: $this->columnAt($this->pos));
             }
+            $nextKeyGraph = null;
 
             if ($c === "'") {
                 $keyStartLine = $this->line;
                 $key = $this->readSingleQuotedScalar();
+                if ($this->captureGraph) {
+                    $nextKeyGraph = new ScalarNode($key, sourceValue: $key);
+                }
                 if ($this->line !== $keyStartLine) {
                     throw new ParserException("Multiline quoted scalars are not allowed as implicit mapping keys at line {$keyStartLine}");
+                }
+                $this->skipSpaces();
+            } elseif ($c === '*') {
+                $alias = $this->parseAliasNode(true);
+                $key = $this->flowKeyToString($alias);
+                if ($this->captureGraph) {
+                    $nextKeyGraph = $this->lastGraphNode ?? $this->graphNodeFromValue($alias);
+                }
+                $this->skipSpaces();
+            } elseif ($c === '!') {
+                $keyTagLine = $this->line;
+                $keyTagColumn = $this->columnAt($this->pos);
+                if (($this->yaml[$this->pos + 1] ?? '') === '<') {
+                    $tagEnd = strpos($this->yaml, '>', $this->pos);
+                    if ($tagEnd === false) {
+                        throw new LexerException("Unterminated verbatim tag at line {$this->line}");
+                    }
+                    $keyTag = substr($this->yaml, $this->pos, $tagEnd - $this->pos + 1);
+                    $this->pos = $tagEnd + 1;
+                } else {
+                    $tagLength = strcspn($this->yaml, " \t\r\n", $this->pos);
+                    $keyTag = substr($this->yaml, $this->pos, $tagLength);
+                    $this->pos += $tagLength;
+                }
+                $this->skipSpaces();
+                $keyStart = $this->pos;
+                $keyStartCharacter = $this->yaml[$this->pos] ?? '';
+                if ($keyStartCharacter === "'") {
+                    $keyScalar = $this->readSingleQuotedScalar();
+                    $keySource = $keyScalar;
+                } elseif ($keyStartCharacter === '"') {
+                    $keyScalar = $this->readDoubleQuotedScalar();
+                    $keySource = $keyScalar;
+                } else {
+                    $keySource = trim($this->readPlainScalar($indent), self::TRIM_CHARACTERS);
+                    $keyScalar = $this->resolveScalar($keySource);
+                }
+                $taggedKey = $this->applyKnownTag($keyTag, $keyScalar, $keyTagLine, $keyTagColumn);
+                $key = is_array($taggedKey) ? $this->flowKeyToString($taggedKey) : $taggedKey;
+                $nextKeyIsMerge = $keyTag === '!!merge'
+                    || $keyTag === '!<tag:yaml.org,2002:merge>';
+                if ($this->captureGraph && !is_array($taggedKey)) {
+                    $graphValue = $taggedKey;
+                    if (in_array($keyTag, ['!!str', '!!binary'], true)) {
+                        $graphValue = $keySource;
+                    }
+                    $nextKeyGraph = new ScalarNode($graphValue, $keyTag, sourceValue: $keySource);
                 }
                 $this->skipSpaces();
             } elseif ($c === '"') {
                 $keyStartLine = $this->line;
                 $key = $this->readDoubleQuotedScalar();
+                if ($this->captureGraph) {
+                    $nextKeyGraph = new ScalarNode($key, sourceValue: $key);
+                }
                 if ($this->line !== $keyStartLine) {
                     throw new ParserException("Multiline quoted scalars are not allowed as implicit mapping keys at line {$keyStartLine}");
                 }
                 $this->skipSpaces();
             } elseif ($c === '[' || $c === '{') {
-                $key = $this->flowKeyToString($c === '[' ? $this->parseFlowSequence() : $this->parseFlowMapping());
+                $keyNode = $c === '[' ? $this->parseFlowSequence() : $this->parseFlowMapping();
+                if ($this->captureGraph) {
+                    $nextKeyGraph = $this->lastGraphNode ?? $this->graphNodeFromValue($keyNode);
+                }
+                $key = $this->flowKeyToString($keyNode);
                 $this->skipSpaces();
             } elseif ($c === '?') {
                 $next = $this->pos + 1 < $this->len ? $this->yaml[$this->pos + 1] : '';
@@ -291,6 +378,10 @@ trait MappingScannerTrait
                     continue;
                 }
                 $key = $this->readPlainScalar($indent);
+                $nextKeyIsMerge = $key === '<<';
+                if ($this->captureGraph) {
+                    $nextKeyGraph = $this->graphPlainKey($key);
+                }
                 $this->skipSpaces();
             } elseif ($c === '' || $c === '#') {
                 $this->pos = $savedPos;
@@ -299,12 +390,23 @@ trait MappingScannerTrait
                 $next = $this->pos + 1 < $this->len ? $this->yaml[$this->pos + 1] : '';
                 if ($next === ' ' || $next === "\t" || $next === "\n" || $next === "\r" || $next === '') {
                     $key = 'null';
+                    if ($this->captureGraph) {
+                        $nextKeyGraph = new ScalarNode(null);
+                    }
                 } else {
                     $key = $this->readPlainScalar($indent);
+                    $nextKeyIsMerge = $key === '<<';
+                    if ($this->captureGraph) {
+                        $nextKeyGraph = $this->graphPlainKey($key);
+                    }
                     $this->skipSpaces();
                 }
             } else {
                 $key = $this->readPlainScalar($indent);
+                $nextKeyIsMerge = $key === '<<';
+                if ($this->captureGraph) {
+                    $nextKeyGraph = $this->graphPlainKey($key);
+                }
                 $this->skipSpaces();
             }
 
@@ -321,7 +423,15 @@ trait MappingScannerTrait
 
             if ($anchorName !== null) {
                 $this->anchors[$anchorName] = $this->deepCopy($key);
+                if ($this->captureGraph && $nextKeyGraph !== null) {
+                    $nextKeyGraph = $this->withGraphProperties($nextKeyGraph, anchor: $anchorName);
+                }
             }
+            if ($this->captureGraph) {
+                $currentKeyGraph = $nextKeyGraph ?? $this->graphPlainKey((string) $key);
+            }
+            $key ??= '';
+            $currentKeyIsMerge = $nextKeyIsMerge;
 
             $this->pos++;
 
@@ -345,6 +455,9 @@ trait MappingScannerTrait
         if ($this->captureMetadata) {
             $this->lastNodeMetadataTree = MetadataNode::mapping($mappingMeta, $mappingOwnMeta);
         }
+        if ($this->captureGraph) {
+            $this->lastGraphNode = new MappingNode($mappingGraph);
+        }
 
         return $mapping;
     }
@@ -357,6 +470,7 @@ trait MappingScannerTrait
     {
         $mapping = [];
         $mappingMeta = [];
+        $mappingGraph = [];
 
         while ($this->pos < $this->len) {
             $c = $this->yaml[$this->pos];
@@ -391,8 +505,7 @@ trait MappingScannerTrait
                         $value = null;
                     }
                 } else {
-                    $lineStart = strrpos(substr($this->yaml, 0, $this->pos), "\n");
-                    $valueCol = ($lineStart === false) ? $this->pos : ($this->pos - $lineStart - 1);
+                    $valueCol = $this->columnAt($this->pos);
                     if ($valueCol < 0) {
                         $valueCol = 0;
                     }
@@ -401,6 +514,12 @@ trait MappingScannerTrait
                         $this->skipInlineComment();
                         $this->skipToEndOfLine();
                     }
+                }
+                if ($this->captureGraph) {
+                    $mappingGraph[] = [
+                        new \MaxBeckers\YamlParser\Node\ScalarNode(null),
+                        $this->lastGraphNode ?? $this->graphNodeFromValue($value),
+                    ];
                 }
 
                 if ($this->captureMetadata) {
@@ -454,13 +573,25 @@ trait MappingScannerTrait
 
                 $keyChar = $this->yaml[$this->pos] ?? '';
                 $keyNext = $this->yaml[$this->pos + 1] ?? '';
+                $keyGraph = null;
 
                 if ($keyChar === '[' || $keyChar === '{') {
-                    $rawKey = $this->flowKeyToString($keyChar === '[' ? $this->parseFlowSequence() : $this->parseFlowMapping());
+                    $keyValue = $keyChar === '[' ? $this->parseFlowSequence() : $this->parseFlowMapping();
+                    if ($this->captureGraph) {
+                        $keyGraph = $this->lastGraphNode ?? $this->graphNodeFromValue($keyValue);
+                    }
+                    $rawKey = $this->flowKeyToString($keyValue);
                 } elseif ($keyChar === '|' || $keyChar === '>') {
                     $rawKey = $keyChar === '|' ? $this->parseLiteralBlock($indent) : $this->parseFoldedBlock($indent);
+                    if ($this->captureGraph) {
+                        $keyGraph = new \MaxBeckers\YamlParser\Node\ScalarNode($rawKey, sourceValue: $rawKey);
+                    }
                 } elseif ($keyChar === '-' && ($keyNext === ' ' || $keyNext === "\t" || $keyNext === "\n" || $keyNext === "\r" || $keyNext === '')) {
-                    $rawKey = $this->flowKeyToString($this->parseBlockSequence($this->columnAt($this->pos)));
+                    $keyValue = $this->parseBlockSequence($this->columnAt($this->pos));
+                    if ($this->captureGraph) {
+                        $keyGraph = $this->lastGraphNode ?? $this->graphNodeFromValue($keyValue);
+                    }
+                    $rawKey = $this->flowKeyToString($keyValue);
                 } elseif ($keyChar === '' || $keyChar === "\n" || $keyChar === "\r" || $keyChar === '#') {
                     $this->skipToEndOfLine();
                     $this->consumeNewline();
@@ -475,19 +606,33 @@ trait MappingScannerTrait
                             || ($this->yaml[$this->pos + $keyLineIndent + 1] ?? '') === '')
                     ) {
                         $this->pos += $keyLineIndent;
-                        $rawKey = $this->flowKeyToString($this->parseBlockSequence($indent));
+                        $keyValue = $this->parseBlockSequence($indent);
+                        if ($this->captureGraph) {
+                            $keyGraph = $this->lastGraphNode ?? $this->graphNodeFromValue($keyValue);
+                        }
+                        $rawKey = $this->flowKeyToString($keyValue);
                     } elseif ($keyLineIndent > $indent && $this->pos < $this->len) {
                         $this->pos += $keyLineIndent;
-                        $rawKey = $this->flowKeyToString($this->parseNode($keyLineIndent));
+                        $keyValue = $this->parseNode($keyLineIndent);
+                        if ($this->captureGraph) {
+                            $keyGraph = $this->lastGraphNode ?? $this->graphNodeFromValue($keyValue);
+                        }
+                        $rawKey = $this->flowKeyToString($keyValue);
                     } else {
                         $rawKey = null;
+                        if ($this->captureGraph) {
+                            $keyGraph = new \MaxBeckers\YamlParser\Node\ScalarNode(null);
+                        }
                     }
                 } else {
                     $keyCol = $this->columnAt($this->pos);
                     $keyLineForMeta = $this->line;
                     $keyStr = $this->readPlainScalar($indent);
                     $this->skipSpaces();
-                    $rawKey = $this->resolveScalar(trim($keyStr));
+                    $rawKey = $this->resolveScalar(trim($keyStr, self::TRIM_CHARACTERS));
+                    if ($this->captureGraph) {
+                        $keyGraph = new \MaxBeckers\YamlParser\Node\ScalarNode($rawKey, sourceValue: trim($keyStr, self::TRIM_CHARACTERS));
+                    }
 
                     if ($this->flowDepth === 0 && ($this->yaml[$this->pos] ?? '') === ':' && $this->isBlockValueIndicator($this->pos)) {
                         $this->pos++;
@@ -498,15 +643,27 @@ trait MappingScannerTrait
                                 column: $keyCol,
                             );
                         }
-                        $rawKey = $this->flowKeyToString($this->parseBlockMappingBody($keyCol, (string) $rawKey));
+                        $keyValue = $this->parseBlockMappingBody(
+                            $keyCol,
+                            (string) $rawKey,
+                            $keyGraph,
+                            $keyStr === '<<',
+                        );
+                        if ($this->captureGraph) {
+                            $keyGraph = $this->lastGraphNode;
+                        }
+                        $rawKey = $this->flowKeyToString($keyValue);
                     }
                 }
 
                 $this->skipSpaces();
-                $key = $rawKey;
+                $key = $rawKey ?? '';
 
                 if ($keyAnchor !== null) {
                     $this->anchors[$keyAnchor] = $this->deepCopy($rawKey);
+                    if ($this->captureGraph && $keyGraph !== null) {
+                        $keyGraph = $this->withGraphProperties($keyGraph, anchor: $keyAnchor);
+                    }
                 }
 
                 $sameLineColon = false;
@@ -532,6 +689,7 @@ trait MappingScannerTrait
                 if ($this->captureMetadata) {
                     $this->lastNodeMetadataTree = null;
                 }
+                $valueGraph = null;
                 if ($this->pos < $this->len && $this->yaml[$this->pos] === ':') {
                     $afterColon = $this->pos + 1 < $this->len ? $this->yaml[$this->pos + 1] : '';
                     if ($afterColon === ' ' || $afterColon === "\t" || $afterColon === "\n" || $afterColon === "\r" || $afterColon === ''
@@ -548,6 +706,7 @@ trait MappingScannerTrait
                         $c2 = $this->yaml[$this->pos] ?? '';
                         if ($this->flowDepth > 0 && ($c2 === ',' || $c2 === ']' || $c2 === '}')) {
                             $value = null;
+                            $valueGraph = new \MaxBeckers\YamlParser\Node\ScalarNode(null);
                         } elseif ($this->pos >= $this->len || $c2 === "\n" || $c2 === "\r") {
                             $this->skipToEndOfLine();
                             $this->consumeNewline();
@@ -556,16 +715,22 @@ trait MappingScannerTrait
                             if ($nextIndent > $indent && $this->pos < $this->len) {
                                 $this->pos += $nextIndent;
                                 $value = $this->parseNode($nextIndent);
+                                if ($this->captureGraph) {
+                                    $valueGraph = $this->lastGraphNode;
+                                }
                             } else {
                                 $value = null;
+                                $valueGraph = new \MaxBeckers\YamlParser\Node\ScalarNode(null);
                             }
                         } else {
-                            $lineStart = strrpos(substr($this->yaml, 0, $this->pos), "\n");
-                            $valueCol = ($lineStart === false) ? $this->pos : ($this->pos - $lineStart - 1);
+                            $valueCol = $this->columnAt($this->pos);
                             if ($valueCol < 0) {
                                 $valueCol = 0;
                             }
                             $value = $this->parseNode($valueCol);
+                            if ($this->captureGraph) {
+                                $valueGraph = $this->lastGraphNode;
+                            }
                             if (!$this->isAtLineStart()) {
                                 $this->skipInlineComment();
                                 $this->skipToEndOfLine();
@@ -573,9 +738,11 @@ trait MappingScannerTrait
                         }
                     } else {
                         $value = null;
+                        $valueGraph = new \MaxBeckers\YamlParser\Node\ScalarNode(null);
                     }
                 } else {
                     $value = null;
+                    $valueGraph = new \MaxBeckers\YamlParser\Node\ScalarNode(null);
                 }
 
                 if ($this->captureMetadata) {
@@ -583,6 +750,12 @@ trait MappingScannerTrait
                 }
 
                 $mapping[$key] = $value;
+                if ($this->captureGraph) {
+                    $mappingGraph[] = [
+                        $keyGraph ?? $this->graphNodeFromValue($rawKey),
+                        $valueGraph ?? $this->graphNodeFromValue($value),
+                    ];
+                }
 
                 $this->consumeNewline();
                 $this->skipBlankLinesAndComments();
@@ -656,6 +829,9 @@ trait MappingScannerTrait
         if ($this->captureMetadata) {
             $this->lastNodeMetadataTree = MetadataNode::mapping($mappingMeta, null);
         }
+        if ($this->captureGraph) {
+            $this->lastGraphNode = new MappingNode($mappingGraph);
+        }
 
         return $mapping;
     }
@@ -665,6 +841,7 @@ trait MappingScannerTrait
         $mappingStartLine = $this->line;
         $mappingStartCol = $this->columnAt($this->pos);
         $mappingMeta = [];
+        $mappingGraph = [];
 
         if ($this->flowDepth === 0) {
             $lineStart = $this->pos - $this->columnAt($this->pos);
@@ -719,13 +896,42 @@ trait MappingScannerTrait
                 $keyMeta = new NodeMetadata(line: $this->line, column: $this->columnAt($this->pos));
                 $this->lastNodeMetadataTree = null;
             }
+            $keyGraph = null;
+            $keyIsMerge = false;
+            if ($this->captureGraph) {
+                $this->lastGraphNode = null;
+            }
 
             if ($c === "'") {
                 $key = $this->readSingleQuotedScalar();
+                if ($this->captureGraph) {
+                    $keyGraph = new ScalarNode($key);
+                }
             } elseif ($c === '"') {
                 $key = $this->readDoubleQuotedScalar();
+                if ($this->captureGraph) {
+                    $keyGraph = new ScalarNode($key);
+                }
             } elseif ($c === '!') {
-                $key = $this->parseTaggedNode(0);
+                $tagStart = $this->pos;
+                $previousSuppress = $this->suppressFlowPairKey;
+                $this->suppressFlowPairKey = true;
+                try {
+                    $key = $this->parseTaggedNode(0);
+                } finally {
+                    $this->suppressFlowPairKey = $previousSuppress;
+                }
+                $keyIsMerge = substr($this->yaml, $tagStart, 7) === '!!merge'
+                    || substr($this->yaml, $tagStart, 28) === '!<tag:yaml.org,2002:merge>';
+                if ($this->captureGraph) {
+                    $keyGraph = $this->lastGraphNode ?? $this->graphNodeFromValue($key);
+                }
+            } elseif ($c === '*') {
+                $keyNode = $this->parseAliasNode(true);
+                $key = $this->flowKeyToString($keyNode);
+                if ($this->captureGraph) {
+                    $keyGraph = $this->lastGraphNode ?? $this->graphNodeFromValue($keyNode);
+                }
             } elseif ($c === '[' || $c === '{' || $c === '*' || $c === '&') {
                 $previousSuppress = $this->suppressFlowPairKey;
                 $this->suppressFlowPairKey = true;
@@ -735,12 +941,23 @@ trait MappingScannerTrait
                     $this->suppressFlowPairKey = $previousSuppress;
                 }
                 $key = $this->flowKeyToString($keyNode);
+                if ($this->captureGraph) {
+                    $keyGraph = $this->lastGraphNode ?? $this->graphNodeFromValue($keyNode);
+                }
             } else {
                 $key = $this->readPlainScalarFlow();
                 if ($key === '') {
                     $key = 'null';
                 }
+                $keyIsMerge = $key === '<<';
+                if ($this->captureGraph) {
+                    $keyGraph = $this->graphPlainKey($key);
+                }
             }
+            if (is_array($key)) {
+                $key = $this->flowKeyToString($key);
+            }
+            $key ??= '';
             $crossed = $this->skipFlowWhitespace();
 
             if ($this->captureMetadata) {
@@ -751,6 +968,7 @@ trait MappingScannerTrait
 
             if ($this->pos >= $this->len || $this->yaml[$this->pos] === ',' || $this->yaml[$this->pos] === '}') {
                 $value = null;
+                $valueGraph = null;
             } elseif ($this->yaml[$this->pos] !== ':') {
                 throw new ParserException("Expected ':' in flow mapping at line {$this->line}");
             } else {
@@ -766,12 +984,14 @@ trait MappingScannerTrait
                 $c2 = $this->yaml[$this->pos] ?? '';
                 if ($c2 === '}' || $c2 === ',') {
                     $value = null;
+                    $valueGraph = null;
                 } else {
                     $posBefore = $this->pos;
                     $previousInFlowMappingValue = $this->inFlowMappingValue;
                     $this->inFlowMappingValue = true;
                     try {
                         $value = $this->parseNode(0);
+                        $valueGraph = $this->lastGraphNode ?? $this->graphNodeFromValue($value);
                     } finally {
                         $this->inFlowMappingValue = $previousInFlowMappingValue;
                     }
@@ -790,8 +1010,15 @@ trait MappingScannerTrait
             if ($this->captureMetadata) {
                 $this->captureMappingEntryMetadata($mappingMeta, $key, $keyMeta, $valueLine, $valueColumn);
             }
+            if ($this->captureGraph) {
+                $mappingGraph[] = [
+                    $keyGraph ?? new ScalarNode((string) $key),
+                    $valueGraph ?? $this->graphNodeFromValue($value),
+                ];
+            }
 
-            if ($key === '<<') {
+            $isMergeKey = $key === '<<' && ($keyIsMerge || ($this->captureGraph && $keyGraph?->tag() === '!!merge'));
+            if ($isMergeKey) {
                 $this->mergeIntoMapping($mapping, $value);
             } else {
                 $mapping[$key] = $value;
@@ -820,6 +1047,9 @@ trait MappingScannerTrait
                 $mappingMeta,
                 new NodeMetadata(line: $mappingStartLine, column: $mappingStartCol),
             );
+        }
+        if ($this->captureGraph) {
+            $this->lastGraphNode = new MappingNode($mappingGraph);
         }
 
         return $mapping;

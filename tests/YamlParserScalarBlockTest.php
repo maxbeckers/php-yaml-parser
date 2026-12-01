@@ -186,6 +186,13 @@ YAML;
         $this->assertEquals("Mark McGwire's year was crippled by a knee injury.\n", $yaml);
     }
 
+    public function testKeepChompingPreservesMultipleBlankOnlyLines(): void
+    {
+        self::assertSame("\n", $this->yamlParser->parsePlainArray(">+\n  \n"));
+        self::assertSame("\n\n", $this->yamlParser->parsePlainArray(">+\n  \n  \n"));
+        self::assertSame("\n\n", $this->yamlParser->parsePlainArray("|+\n  \n  \n"));
+    }
+
     public function testParseYaml_withFoldedMoreIndentedScalars()
     {
         $input = <<<'YAML'
