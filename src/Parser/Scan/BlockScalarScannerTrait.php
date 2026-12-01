@@ -4,6 +4,8 @@ namespace MaxBeckers\YamlParser\Parser\Scan;
 
 use MaxBeckers\YamlParser\Exception\LexerException;
 use MaxBeckers\YamlParser\Exception\ParserException;
+use MaxBeckers\YamlParser\Format\Style;
+use MaxBeckers\YamlParser\Node\ScalarNode;
 
 /**
  * Internal parser module composed into ScanParser.
@@ -19,10 +21,15 @@ trait BlockScalarScannerTrait
     private function parseTopLevelBlockScalar(): string
     {
         $c = $this->yaml[$this->pos] ?? '';
-
-        return $c === '|'
+        $value = $c === '|'
             ? $this->parseLiteralBlock(-1)
             : $this->parseFoldedBlock(-1);
+
+        if ($this->captureGraph) {
+            $this->lastGraphNode = new ScalarNode($value);
+        }
+
+        return $value;
     }
 
     private function parseLiteralBlock(int $contextIndent): string
@@ -35,7 +42,7 @@ trait BlockScalarScannerTrait
             throw new ParserException("Comment indicator '#' must be preceded by whitespace at line {$this->line}");
         }
         [$chompingIndicator, $indentIndicator] = $this->readBlockScalarHeader();
-        $this->validateBlockScalarHeaderTail('literal');
+        $this->validateBlockScalarHeaderTail(Style::LITERAL);
 
         $this->skipToEndOfLine();
         $this->consumeNewline();
@@ -53,7 +60,7 @@ trait BlockScalarScannerTrait
             throw new ParserException("Comment indicator '#' must be preceded by whitespace at line {$this->line}");
         }
         [$chompingIndicator, $indentIndicator] = $this->readBlockScalarHeader();
-        $this->validateBlockScalarHeaderTail('folded');
+        $this->validateBlockScalarHeaderTail(Style::FOLDED);
 
         $this->skipToEndOfLine();
         $this->consumeNewline();
@@ -242,7 +249,7 @@ trait BlockScalarScannerTrait
         }
 
         if ($pendingNewlines > 0) {
-            $result .= str_repeat("\n", $pendingNewlines);
+            $result .= str_repeat("\n", $result === '' ? $pendingNewlines - 1 : $pendingNewlines);
         }
 
         return $result;
@@ -251,7 +258,7 @@ trait BlockScalarScannerTrait
     private function applyChomping(string $scalar, ?string $chomp): string
     {
         if (rtrim($scalar, "\n") === '') {
-            return $chomp === '+' ? "\n" : '';
+            return $chomp === '+' ? $scalar . "\n" : '';
         }
 
         if ($chomp === '-') {

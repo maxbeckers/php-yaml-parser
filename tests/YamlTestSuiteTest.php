@@ -43,35 +43,37 @@ class YamlTestSuiteTest extends TestCase
     public static function yamlTestSuiteProvider(): \Generator
     {
         $dataDir = dirname(__DIR__) . '/vendor/yaml/yaml-test-suite';
-        $shortcodeDirs = glob($dataDir . '/*', GLOB_ONLYDIR);
-
-        if (empty($shortcodeDirs)) {
+        if (!is_dir($dataDir)) {
             yield 'yaml-test-suite-empty' => ['YAML Test Suite Empty', '', false];
 
             return;
         }
 
-        foreach ($shortcodeDirs as $shortcodeDir) {
-            $shortcode = basename($shortcodeDir);
-            if (in_array($shortcode, ['name', 'tags'], true)) {
+        $fixtureCount = 0;
+        $files = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($dataDir, \FilesystemIterator::SKIP_DOTS),
+        );
+        foreach ($files as $file) {
+            if (!$file->isFile() || $file->getFilename() !== 'in.yaml') {
                 continue;
             }
 
-            if (file_exists($shortcodeDir . '/in.yaml')) {
-                $isErrorExpected = file_exists($shortcodeDir . '/error');
-                $testName = is_file($shortcodeDir . '/===') ? trim(file_get_contents($shortcodeDir . '/===')) : $shortcode;
-                yield $shortcode => [$testName, $shortcodeDir . '/in.yaml', $isErrorExpected];
-            } else {
-                $subDirs = glob($shortcodeDir . '/*', GLOB_ONLYDIR);
-                foreach ($subDirs as $subDir) {
-                    if (file_exists($subDir . '/in.yaml')) {
-                        $shortcodeSub = $shortcode . '-' . basename($subDir);
-                        $testName = is_file($subDir . '/===') ? trim(file_get_contents($subDir . '/===')) : $shortcode;
-                        $isErrorExpected = file_exists($subDir . '/error');
-                        yield $shortcodeSub => [$testName, $subDir . '/in.yaml', $isErrorExpected];
-                    }
-                }
-            }
+            $fixtureDirectory = $file->getPath();
+            $fixture = substr($fixtureDirectory, strlen($dataDir) + 1);
+            $descriptionPath = $fixtureDirectory . DIRECTORY_SEPARATOR . '===';
+            $description = is_file($descriptionPath) ? file_get_contents($descriptionPath) : false;
+            $testName = is_string($description) ? trim($description) : $fixture;
+            ++$fixtureCount;
+
+            yield $fixture => [
+                $testName,
+                $file->getPathname(),
+                is_file($fixtureDirectory . DIRECTORY_SEPARATOR . 'error'),
+            ];
+        }
+
+        if ($fixtureCount === 0) {
+            yield 'yaml-test-suite-has-no-input-fixtures' => ['YAML Test Suite Empty', '', false];
         }
     }
 }

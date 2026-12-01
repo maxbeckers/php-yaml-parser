@@ -10,6 +10,7 @@ final class MetadataProvider
     private ?\SplObjectStorage $anchoredNodes = null;
     /** @var array<string, MetadataNode|false> */
     private array $namedAnchors = [];
+    private ?string $boundValueFingerprint;
     /**
      * @param list<MetadataNode> $documentMetadataNodes one metadata tree per parsed document
      * @param array<string, int> $anchorCounts occurrences in the parsed stream
@@ -19,7 +20,32 @@ final class MetadataProvider
         private readonly bool $stripWrapperOnSingleItem = true,
         private readonly mixed $parsedValue = null,
         private readonly array $anchorCounts = [],
+        private readonly mixed $boundValue = null,
+        private readonly bool $hasBoundValue = false,
+        ?string $boundValueFingerprint = null,
     ) {
+        $this->boundValueFingerprint = $this->hasBoundValue
+            ? ($boundValueFingerprint ?? self::fingerprint($this->boundValue))
+            : null;
+    }
+
+    public static function fingerprint(mixed $value): ?string
+    {
+        $context = hash_init('sha256');
+        if (!self::fingerprintValue($value, new \SplObjectStorage(), 0, $context)) {
+            return null;
+        }
+
+        return hash_final($context);
+    }
+
+    public function isCompatibleValue(mixed $value): bool
+    {
+        if (!$this->hasBoundValue || $this->boundValueFingerprint === null) {
+            return false;
+        }
+
+        return self::fingerprint($value) === $this->boundValueFingerprint;
     }
 
     public function getMetadata(array|string|int|null $path = []): ?NodeMetadata
@@ -100,13 +126,13 @@ final class MetadataProvider
             return null;
         }
         if ($value instanceof \ArrayObject && $this->anchoredNodes !== null
-            && $this->anchoredNodes->contains($value) && $this->anchoredNodes[$value] === false) {
+            && $this->anchoredNodes->offsetExists($value) && $this->anchoredNodes[$value] === false) {
             return null;
         }
         if ($node->getOwnMetadata()?->getAlias() === null) {
             return $node;
         }
-        if (!$value instanceof \ArrayObject || $this->anchoredNodes === null || !$this->anchoredNodes->contains($value)) {
+        if (!$value instanceof \ArrayObject || $this->anchoredNodes === null || !$this->anchoredNodes->offsetExists($value)) {
             return null;
         }
         $resolved = $this->anchoredNodes[$value];
@@ -124,7 +150,7 @@ final class MetadataProvider
         }
         if ($value instanceof \ArrayObject && $node->getOwnMetadata()?->getAnchor() !== null) {
             // Reused collection anchors can resolve to the same object with different syntactic trees.
-            if ($this->anchoredNodes->contains($value)) {
+            if ($this->anchoredNodes->offsetExists($value)) {
                 $this->anchoredNodes[$value] = false;
             } else {
                 $this->anchoredNodes[$value] = $node;
@@ -164,7 +190,7 @@ final class MetadataProvider
         if ($direct !== null) {
             return $direct;
         }
-        if ($visited->contains($node)) {
+        if ($visited->offsetExists($node)) {
             $unknown = true;
 
             return null;
@@ -173,7 +199,7 @@ final class MetadataProvider
         if ($merge === null) {
             return null;
         }
-        $visited->attach($node);
+        $visited->offsetSet($node);
         try {
             $sources = $merge->isSequence() ? $merge->getValueNodes() : [$merge];
             foreach ($sources as $source) {
@@ -192,7 +218,7 @@ final class MetadataProvider
                 }
             }
         } finally {
-            $visited->detach($node);
+            $visited->offsetUnset($node);
         }
 
         return null;
@@ -350,5 +376,48 @@ final class MetadataProvider
         }
 
         return ctype_digit($segment) ? (int) $segment : null;
+    }
+
+    private static function fingerprintValue(mixed $value, \SplObjectStorage $objects, int $depth, \HashContext $context): bool
+    {
+        if ($depth > 256) {
+            return false;
+        }
+        if (is_float($value)) {
+            hash_update($context, 'float:' . pack('d', $value));
+
+            return true;
+        }
+        if (is_scalar($value) || $value === null) {
+            hash_update($context, 'scalar:' . serialize($value));
+
+            return true;
+        }
+        if (is_array($value)) {
+            hash_update($context, 'array:' . count($value) . ':');
+            foreach ($value as $key => $item) {
+                hash_update($context, serialize($key));
+                if (!self::fingerprintValue($item, $objects, $depth + 1, $context)) {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+        if (!$value instanceof \ArrayObject && !$value instanceof \stdClass) {
+            return false;
+        }
+        if ($objects->offsetExists($value)) {
+            hash_update($context, 'reference:' . $objects[$value] . ':');
+
+            return true;
+        }
+
+        $objectIndex = count($objects);
+        $objects[$value] = $objectIndex;
+        $items = $value instanceof \ArrayObject ? $value->getArrayCopy() : get_object_vars($value);
+        hash_update($context, 'object:' . serialize($value::class) . spl_object_id($value) . ':');
+
+        return self::fingerprintValue($items, $objects, $depth + 1, $context);
     }
 }

@@ -6,7 +6,9 @@ use MaxBeckers\YamlParser\Exception\LexerException;
 use MaxBeckers\YamlParser\Exception\ParserException;
 use MaxBeckers\YamlParser\Exception\ResolverException;
 use MaxBeckers\YamlParser\Metadata\MetadataNode;
+use MaxBeckers\YamlParser\Node\AliasNode;
 use MaxBeckers\YamlParser\Node\NodeMetadata;
+use MaxBeckers\YamlParser\Node\ScalarNode;
 
 /**
  * Internal parser module composed into ScanParser.
@@ -29,11 +31,14 @@ trait AnchorAliasTagScannerTrait
             throw new ParserException("Invalid anchor: empty anchor name at line {$this->line}");
         }
         $anchorName = substr($this->yaml, $this->pos, $end);
+        $anchorLine = $this->line;
         if ($this->captureMetadata) {
             $this->metadataAnchorCounts[$anchorName] = ($this->metadataAnchorCounts[$anchorName] ?? 0) + 1;
         }
         $this->pos += $end;
         $this->skipSpaces();
+        $anchorAndNodeShareLine = $anchorLine === $this->line
+            && $this->isInlineMappingKeyAhead($this->pos);
 
         $c = $this->pos < $this->len ? $this->yaml[$this->pos] : '';
         if ($c === '*') {
@@ -52,6 +57,9 @@ trait AnchorAliasTagScannerTrait
 
             if ($this->pos >= $this->len) {
                 $this->anchors[$anchorName] = null;
+                if ($this->captureGraph) {
+                    $this->lastGraphNode = new ScalarNode(null, nodeAnchor: $anchorName);
+                }
                 if ($this->captureMetadata) {
                     $this->pendingAnchorForMetadata = $anchorName;
                 }
@@ -62,6 +70,9 @@ trait AnchorAliasTagScannerTrait
             $nextIndent = $this->countLineIndent();
             if ($nextIndent < $indent || ($nextIndent === $indent && $anchorCol !== $indent)) {
                 $this->anchors[$anchorName] = null;
+                if ($this->captureGraph) {
+                    $this->lastGraphNode = new ScalarNode(null, nodeAnchor: $anchorName);
+                }
                 if ($this->captureMetadata) {
                     $this->pendingAnchorForMetadata = $anchorName;
                 }
@@ -90,8 +101,26 @@ trait AnchorAliasTagScannerTrait
             $this->pendingAnchorForMetadata = $anchorName;
             $this->lastNodeMetadataTree = $childMetadataTree;
         }
+        if ($this->captureGraph) {
+            $childGraphNode = $this->lastGraphNode ?? $this->graphNodeFromValue($value);
+            $this->lastGraphNode = $this->withGraphPropertiesOnImplicitMappingKey(
+                $childGraphNode,
+                null,
+                $anchorName,
+                $anchorAndNodeShareLine,
+            );
+        }
 
-        $this->anchors[$anchorName] = $this->deepCopy($value);
+        $anchorValue = $value;
+        if ($anchorAndNodeShareLine
+            && $this->lastGraphNode instanceof \MaxBeckers\YamlParser\Node\MappingNode
+            && $this->lastGraphNode->pairs !== []
+            && $this->lastGraphNode->pairs[0][0] instanceof \MaxBeckers\YamlParser\Node\ScalarNode
+            && is_array($value)
+        ) {
+            $anchorValue = array_key_first($value);
+        }
+        $this->anchors[$anchorName] = $this->deepCopy($anchorValue);
 
         return [
             self::ANCHOR_MARKER => $anchorName,
@@ -99,11 +128,11 @@ trait AnchorAliasTagScannerTrait
         ];
     }
 
-    private function parseAliasNode(): array
+    private function parseAliasNode(bool $mappingKey = false): array
     {
         $this->hasAnchorsOrAliases = true;
         $this->pos++; // skip '*'
-        $end = strcspn($this->yaml, " \t\r\n,{}[]", $this->pos);
+        $end = $this->aliasNameLength($this->pos, $mappingKey);
         if ($end === 0) {
             throw new ParserException("Invalid alias: empty alias name at line {$this->line}");
         }
@@ -118,6 +147,9 @@ trait AnchorAliasTagScannerTrait
                 column: $this->columnAt($this->pos - strlen($aliasName) - 1),
             );
             $this->lastNodeMetadataTree = MetadataNode::scalar($aliasMeta);
+        }
+        if ($this->captureGraph) {
+            $this->lastGraphNode = new AliasNode($aliasName);
         }
 
         return [self::FORWARD_ALIAS_MARKER => $aliasName];
@@ -138,6 +170,8 @@ trait AnchorAliasTagScannerTrait
         $tag = substr($this->yaml, $this->pos, $end);
         $this->pos += $end;
         $this->skipSpaces();
+        $tagAndNodeShareLine = $tagLine === $this->line
+            && $this->isInlineMappingKeyAhead($this->pos);
 
         if (str_starts_with($tag, '!<')) {
             $inner = substr($tag, 2, -1); // strip !< and >
@@ -163,15 +197,84 @@ trait AnchorAliasTagScannerTrait
             }
         }
 
+        if ($tagAndNodeShareLine
+            && !in_array($this->yaml[$this->pos] ?? '', ["'", '"', '[', '{', '&', '*', '|', '>'], true)
+            && in_array($tag, [
+                '!!str', '!<tag:yaml.org,2002:str>',
+                '!!int', '!<tag:yaml.org,2002:int>',
+                '!!float', '!<tag:yaml.org,2002:float>',
+                '!!bool', '!<tag:yaml.org,2002:bool>',
+                '!!null', '!<tag:yaml.org,2002:null>',
+                '!!binary', '!<tag:yaml.org,2002:binary>',
+            ], true)
+        ) {
+            $sourceValue = $this->flowDepth > 0
+                ? $this->readPlainScalarFlow()
+                : trim($this->readPlainScalar($indent), self::TRIM_CHARACTERS);
+            if ($this->flowDepth > 0) {
+                $this->skipFlowWhitespace();
+            } else {
+                $this->skipSpaces();
+            }
+
+            if (($this->yaml[$this->pos] ?? '') === ':'
+                && ($this->flowDepth > 0
+                    ? in_array($this->yaml[$this->pos + 1] ?? '', [' ', "\t", "\n", "\r", '', ',', '}', ']'], true)
+                    : in_array($this->yaml[$this->pos + 1] ?? '', [' ', "\t", "\n", "\r", ''], true))
+            ) {
+                $taggedKey = $this->applyKnownTag($tag, $sourceValue, $tagLine, $tagCol);
+                $graphValue = in_array($tag, [
+                    '!!str', '!<tag:yaml.org,2002:str>',
+                    '!!binary', '!<tag:yaml.org,2002:binary>',
+                ], true) ? $sourceValue : $taggedKey;
+                if ($this->captureGraph && !is_array($graphValue)) {
+                    $this->lastGraphNode = new ScalarNode($graphValue, $tag, sourceValue: $sourceValue);
+                }
+
+                if ($this->flowDepth > 0) {
+                    return $taggedKey === null ? 'null' : $taggedKey;
+                }
+
+                $this->pos++;
+                $this->skipSpaces();
+                if ($this->captureMetadata) {
+                    $this->pendingFirstKeyMetadataForMappingBody = new NodeMetadata(
+                        line: $tagLine,
+                        column: $tagCol,
+                    );
+                }
+
+                return $this->parseBlockMappingBody(
+                    $indent,
+                    $taggedKey === null
+                        ? 'null'
+                        : (is_array($taggedKey) ? $this->flowKeyToString($taggedKey) : (string) $taggedKey),
+                    $this->captureGraph && !is_array($graphValue)
+                        ? new ScalarNode($graphValue, $tag, sourceValue: $sourceValue)
+                        : null,
+                    false,
+                );
+            }
+        }
+
         $c = $this->yaml[$this->pos] ?? '';
         if ($c === ',' && $this->flowDepth === 0) {
             throw new LexerException("Invalid comma after tag at line {$this->line}");
         }
 
-        if ($tag === '!' && $c !== "\n" && $c !== "\r" && $c !== '#' && $c !== '' && $c !== ',' && $c !== '}' && $c !== ']') {
+        if ($tag === '!' && $c !== "\n" && $c !== "\r" && $c !== '#' && $c !== '' && $c !== ',' && $c !== '}' && $c !== ']'
+            && !in_array($c, ["'", '"', '[', '{', '&', '*', '|', '>', '?'], true)
+        ) {
             $rawScalar = $this->readPlainScalar($indent);
             if ($this->captureMetadata) {
                 $this->pendingTagForMetadata = $tag;
+            }
+            if ($this->captureGraph) {
+                $this->lastGraphNode = new ScalarNode(
+                    (string) $rawScalar,
+                    nodeTag: $tag,
+                    sourceValue: $rawScalar,
+                );
             }
 
             return is_array($rawScalar) ? $rawScalar : (string) $rawScalar;
@@ -212,8 +315,42 @@ trait AnchorAliasTagScannerTrait
         if ($this->captureMetadata) {
             $this->pendingTagForMetadata = $tag;
         }
+        $taggedValue = $this->applyKnownTag($tag, $value, $tagLine, $tagCol);
+        if ($this->captureGraph) {
+            $childGraphNode = $this->lastGraphNode ?? $this->graphNodeFromValue($value);
+            if ($childGraphNode instanceof ScalarNode) {
+                $scalarValue = $childGraphNode->sourceValue ?? (string) $childGraphNode->value;
+                if (!in_array($tag, ['!!str', '!!binary'], true) && (is_scalar($taggedValue) || $taggedValue === null)) {
+                    $scalarValue = $taggedValue;
+                } elseif (!in_array($tag, ['!!str', '!!binary'], true)) {
+                    $resolvedGraphValue = $this->applyKnownTag(
+                        $tag,
+                        $childGraphNode->value,
+                        $tagLine,
+                        $tagCol,
+                    );
+                    if (is_scalar($resolvedGraphValue) || $resolvedGraphValue === null) {
+                        $scalarValue = $resolvedGraphValue;
+                    }
+                }
+                $this->lastGraphNode = new ScalarNode(
+                    $scalarValue,
+                    $tag,
+                    $childGraphNode->anchor(),
+                    $childGraphNode->style,
+                    $childGraphNode->sourceValue,
+                );
+            } else {
+                $this->lastGraphNode = $this->withGraphPropertiesOnImplicitMappingKey(
+                    $childGraphNode,
+                    $tag,
+                    null,
+                    $tagAndNodeShareLine,
+                );
+            }
+        }
 
-        return $this->applyKnownTag($tag, $value, $tagLine, $tagCol);
+        return $taggedValue;
     }
 
     private function applyKnownTag(string $tag, mixed $value, int $tagLine, int $tagCol): mixed

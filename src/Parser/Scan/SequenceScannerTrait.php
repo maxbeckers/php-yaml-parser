@@ -5,7 +5,10 @@ namespace MaxBeckers\YamlParser\Parser\Scan;
 use MaxBeckers\YamlParser\Exception\LexerException;
 use MaxBeckers\YamlParser\Exception\ParserException;
 use MaxBeckers\YamlParser\Metadata\MetadataNode;
+use MaxBeckers\YamlParser\Node\MappingNode;
 use MaxBeckers\YamlParser\Node\NodeMetadata;
+use MaxBeckers\YamlParser\Node\ScalarNode;
+use MaxBeckers\YamlParser\Node\SequenceNode;
 
 /**
  * Internal parser module composed into ScanParser.
@@ -22,6 +25,7 @@ trait SequenceScannerTrait
     {
         $items = [];
         $itemsMeta = [];
+        $itemsGraph = [];
         $sequenceOwnMeta = $this->captureMetadata
             ? new NodeMetadata(line: $this->line, column: $indent)
             : null;
@@ -67,6 +71,9 @@ trait SequenceScannerTrait
 
                 if ($this->pos >= $this->len) {
                     $items[] = null;
+                    if ($this->captureGraph) {
+                        $itemsGraph[] = new \MaxBeckers\YamlParser\Node\ScalarNode(null);
+                    }
                     if ($this->captureMetadata) {
                         $itemsMeta[] = MetadataNode::scalar(new NodeMetadata(line: $this->line, column: $this->columnAt($this->pos)));
                     }
@@ -76,6 +83,9 @@ trait SequenceScannerTrait
                 $itemIndent = $this->countLineIndent();
                 if ($itemIndent <= $indent) {
                     $items[] = null;
+                    if ($this->captureGraph) {
+                        $itemsGraph[] = new \MaxBeckers\YamlParser\Node\ScalarNode(null);
+                    }
                     if ($this->captureMetadata) {
                         $itemsMeta[] = MetadataNode::scalar(new NodeMetadata(line: $this->line, column: $this->columnAt($this->pos)));
                     }
@@ -86,6 +96,9 @@ trait SequenceScannerTrait
                         $this->skipToEndOfLine();
                     }
                     $items[] = $item;
+                    if ($this->captureGraph) {
+                        $itemsGraph[] = $this->lastGraphNode ?? $this->graphNodeFromValue($item);
+                    }
                     if ($this->captureMetadata) {
                         $itemsMeta[] = $this->lastNodeMetadataTree;
                     }
@@ -93,7 +106,11 @@ trait SequenceScannerTrait
             } else {
                 $c2 = $this->yaml[$this->pos];
                 if ($c2 === '|' || $c2 === '>') {
-                    $items[] = $this->parseNode($indent);
+                    $item = $this->parseNode($indent);
+                    $items[] = $item;
+                    if ($this->captureGraph) {
+                        $itemsGraph[] = $this->lastGraphNode ?? $this->graphNodeFromValue($item);
+                    }
                     if ($this->captureMetadata) {
                         $itemsMeta[] = $this->lastNodeMetadataTree;
                     }
@@ -101,7 +118,11 @@ trait SequenceScannerTrait
                         $this->skipToEndOfLine();
                     }
                 } else {
-                    $items[] = $this->parseNode($indent + 2);
+                    $item = $this->parseNode($indent + 2);
+                    $items[] = $item;
+                    if ($this->captureGraph) {
+                        $itemsGraph[] = $this->lastGraphNode ?? $this->graphNodeFromValue($item);
+                    }
                     if ($this->captureMetadata) {
                         $itemsMeta[] = $this->lastNodeMetadataTree;
                     }
@@ -135,13 +156,16 @@ trait SequenceScannerTrait
                 }
                 $this->pos = $strayPos;
                 $lineEnd = $this->pos + strcspn($this->yaml, "\n\r", $this->pos);
-                $foldLine = rtrim(substr($this->yaml, $this->pos, $lineEnd - $this->pos));
+                $foldLine = rtrim(substr($this->yaml, $this->pos, $lineEnd - $this->pos), self::TRIM_CHARACTERS);
                 $commentPos = strpos($foldLine, ' #');
                 if ($commentPos !== false) {
-                    $foldLine = rtrim(substr($foldLine, 0, $commentPos));
+                    $foldLine = rtrim(substr($foldLine, 0, $commentPos), self::TRIM_CHARACTERS);
                 }
                 if ($foldLine !== '') {
                     $items[$lastIdx] .= ' ' . $foldLine;
+                    if ($this->captureGraph) {
+                        $itemsGraph[$lastIdx] = new ScalarNode($items[$lastIdx]);
+                    }
                 }
                 $this->pos = $lineEnd;
                 $this->consumeNewline();
@@ -173,6 +197,9 @@ trait SequenceScannerTrait
         if ($this->captureMetadata) {
             $this->lastNodeMetadataTree = MetadataNode::sequence($itemsMeta, $sequenceOwnMeta);
         }
+        if ($this->captureGraph) {
+            $this->lastGraphNode = new \MaxBeckers\YamlParser\Node\SequenceNode($itemsGraph);
+        }
 
         return $items;
     }
@@ -182,6 +209,7 @@ trait SequenceScannerTrait
         $flowStartLine = $this->line;
         $flowStartCol = $this->columnAt($this->pos);
         $itemsMeta = [];
+        $itemsGraph = [];
         $this->pos++;
         $this->flowDepth++;
         $this->skipFlowWhitespace();
@@ -250,6 +278,9 @@ trait SequenceScannerTrait
             $this->lastKeyWasExplicit = false;
 
             $items[] = $item;
+            if ($this->captureGraph) {
+                $itemsGraph[] = $this->lastGraphNode ?? $this->graphNodeFromValue($item);
+            }
             if ($this->captureMetadata) {
                 $itemsMeta[] = $this->lastNodeMetadataTree;
             }
@@ -305,6 +336,9 @@ trait SequenceScannerTrait
                 new NodeMetadata(line: $flowStartLine, column: $flowStartCol),
             );
         }
+        if ($this->captureGraph) {
+            $this->lastGraphNode = new SequenceNode($itemsGraph);
+        }
 
         return $items;
     }
@@ -322,6 +356,7 @@ trait SequenceScannerTrait
         $startLine = $this->line;
         $startCol = $this->columnAt($this->pos);
         $node = $this->yaml[$this->pos] === '[' ? $this->parseFlowSequence() : $this->parseFlowMapping();
+        $keyGraph = $this->lastGraphNode;
 
         if ($suppressPairKey) {
             return $node;
@@ -348,7 +383,7 @@ trait SequenceScannerTrait
             $this->pos++;
             $this->skipSpaces();
 
-            return $this->parseBlockMappingBody($indent, $this->flowKeyToString($node));
+            return $this->parseBlockMappingBody($indent, $this->flowKeyToString($node), $keyGraph, false);
         }
 
         $this->pos++;
@@ -360,6 +395,9 @@ trait SequenceScannerTrait
             $valueColumn = $this->columnAt($this->pos);
         }
         $value = ($c === '' || $c === '}' || $c === ',' || $c === ']') ? null : $this->parseNode($indent);
+        $valueGraph = $this->captureGraph
+            ? ($this->lastGraphNode ?? $this->graphNodeFromValue($value))
+            : null;
 
         if ($this->captureMetadata) {
             $this->captureSinglePairMetadata(
@@ -369,6 +407,14 @@ trait SequenceScannerTrait
                 $valueLine,
                 $valueColumn,
             );
+        }
+        if ($this->captureGraph) {
+            $this->lastGraphNode = new MappingNode([
+                [
+                    $keyGraph ?? $this->graphNodeFromValue($node),
+                    $valueGraph ?? $this->graphNodeFromValue($value),
+                ],
+            ]);
         }
 
         return [$this->flowKeyToString($node) => $value];

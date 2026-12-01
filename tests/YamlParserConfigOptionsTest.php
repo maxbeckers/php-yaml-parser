@@ -4,6 +4,8 @@ namespace MaxBeckers\YamlParser\Tests;
 
 use MaxBeckers\YamlParser\Config\ParsingConfig;
 use MaxBeckers\YamlParser\Exception\ParserException;
+use MaxBeckers\YamlParser\Node\MappingNode;
+use MaxBeckers\YamlParser\Node\ScalarNode;
 use MaxBeckers\YamlParser\YamlParser;
 use PHPUnit\Framework\TestCase;
 
@@ -41,6 +43,32 @@ YAML;
         $this->expectExceptionMessage('Maximum parsing depth of 3 exceeded');
 
         $yamlParser->parse($yaml);
+    }
+
+    public function testDeepMappingsMatchAcrossParserTrackingModes(): void
+    {
+        $depth = 32;
+        $lines = [];
+        for ($index = 0; $index < $depth; ++$index) {
+            $lines[] = str_repeat(' ', $index * 2) . 'child:';
+        }
+        $lines[] = str_repeat(' ', $depth * 2) . 'value: leaf';
+        $yaml = implode("\n", $lines);
+
+        $ordinary = new YamlParser(config: new ParsingConfig(returnPlainArrays: true));
+        $metadata = new YamlParser(config: new ParsingConfig(returnPlainArrays: true, preserveMetadata: true));
+        $value = $ordinary->parse($yaml);
+        self::assertSame($value, $metadata->parse($yaml));
+        self::assertSame($depth + 1, $metadata->getMetadataProvider()->getMetadata([...array_fill(0, $depth, 'child'), 'value'])?->getLine());
+
+        $node = $ordinary->parseGraph($yaml)->documents[0]->root;
+        for ($index = 0; $index < $depth; ++$index) {
+            self::assertInstanceOf(MappingNode::class, $node);
+            $node = $node->pairs[0][1];
+        }
+        self::assertInstanceOf(MappingNode::class, $node);
+        self::assertInstanceOf(ScalarNode::class, $node->pairs[0][1]);
+        self::assertSame('leaf', $node->pairs[0][1]->value);
     }
 
     public function testStrictModeTrueRejectsMalformedNestedMappingInScalarValue(): void

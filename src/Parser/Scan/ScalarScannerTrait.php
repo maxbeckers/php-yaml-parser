@@ -5,7 +5,9 @@ namespace MaxBeckers\YamlParser\Parser\Scan;
 use MaxBeckers\YamlParser\Exception\LexerException;
 use MaxBeckers\YamlParser\Exception\ParserException;
 use MaxBeckers\YamlParser\Format\Version;
+use MaxBeckers\YamlParser\Node\MappingNode;
 use MaxBeckers\YamlParser\Node\NodeMetadata;
+use MaxBeckers\YamlParser\Node\ScalarNode;
 use MaxBeckers\YamlParser\Parser\FastScalarResolver;
 
 /**
@@ -70,10 +72,10 @@ trait ScalarScannerTrait
                         break;
                     }
                 }
-                $lineVal = rtrim(substr($this->yaml, $currentLineStart, $this->pos - $currentLineStart));
+                $lineVal = rtrim(substr($this->yaml, $currentLineStart, $this->pos - $currentLineStart), self::TRIM_CHARACTERS);
                 $commentPos = strpos($lineVal, ' #');
                 if ($commentPos !== false) {
-                    $lineVal = rtrim(substr($lineVal, 0, $commentPos));
+                    $lineVal = rtrim(substr($lineVal, 0, $commentPos), self::TRIM_CHARACTERS);
                 }
                 if ($lineVal !== '') {
                     $parts[] = $lineVal;
@@ -244,10 +246,10 @@ trait ScalarScannerTrait
         }
 
         if ($parts !== []) {
-            $lastPart = rtrim(substr($this->yaml, $currentLineStart, $this->pos - $currentLineStart));
+            $lastPart = rtrim(substr($this->yaml, $currentLineStart, $this->pos - $currentLineStart), self::TRIM_CHARACTERS);
             $commentPos = strpos($lastPart, ' #');
             if ($commentPos !== false) {
-                $lastPart = rtrim(substr($lastPart, 0, $commentPos));
+                $lastPart = rtrim(substr($lastPart, 0, $commentPos), self::TRIM_CHARACTERS);
             }
             if ($lastPart !== '') {
                 $parts[] = $lastPart;
@@ -263,7 +265,7 @@ trait ScalarScannerTrait
                 }
             }
 
-            return rtrim($result);
+            return rtrim($result, self::TRIM_CHARACTERS);
         }
 
         $raw = substr($this->yaml, $start, $this->pos - $start);
@@ -272,7 +274,7 @@ trait ScalarScannerTrait
             $raw = substr($raw, 0, $commentPos);
         }
 
-        return rtrim($raw);
+        return rtrim($raw, self::TRIM_CHARACTERS);
     }
 
     /**
@@ -343,7 +345,7 @@ trait ScalarScannerTrait
 
         $this->lastPlainScalarInFlowHadNewline = $hadNewline;
 
-        return trim($result);
+        return trim($result, self::TRIM_CHARACTERS);
     }
 
     /**
@@ -372,7 +374,7 @@ trait ScalarScannerTrait
     {
         while ($pos < $this->len) {
             $lineEnd = $pos + strcspn($this->yaml, "\n\r", $pos);
-            $line = rtrim(substr($this->yaml, $pos, $lineEnd - $pos));
+            $line = rtrim(substr($this->yaml, $pos, $lineEnd - $pos), self::TRIM_CHARACTERS);
             $pos = $lineEnd;
             if ($pos < $this->len && $this->yaml[$pos] === "\r") {
                 $pos++;
@@ -453,7 +455,7 @@ trait ScalarScannerTrait
             $this->skipSpaces();
         }
 
-        if ($this->pos < $this->len && $this->yaml[$this->pos] === ':') {
+        if (!$this->suppressFlowPairKey && $this->pos < $this->len && $this->yaml[$this->pos] === ':') {
             $afterColon = $this->pos + 1 < $this->len ? $this->yaml[$this->pos + 1] : '';
             if ($afterColon === ' ' || $afterColon === "\t" || $afterColon === "\n" || $afterColon === "\r" || $afterColon === ''
                 || ($this->flowDepth > 0 && ($afterColon === ',' || $afterColon === '}' || $afterColon === ']'))
@@ -468,7 +470,14 @@ trait ScalarScannerTrait
                     $this->pos++;
                     $this->skipSpaces();
 
-                    return $this->parseBlockMappingBody($indent, $scalar);
+                    return $this->parseBlockMappingBody(
+                        $indent,
+                        $scalar,
+                        $this->captureGraph
+                            ? new ScalarNode($scalar, sourceValue: $scalar)
+                            : null,
+                        false,
+                    );
                 }
                 $this->pos++;
                 $this->skipFlowWhitespace();
@@ -479,9 +488,20 @@ trait ScalarScannerTrait
                     $valueColumn = $this->columnAt($this->pos);
                 }
                 $value = ($c2 === '}' || $c2 === ',' || $c2 === ']') ? null : $this->parseNode($indent);
+                $valueGraph = $this->captureGraph
+                    ? ($this->lastGraphNode ?? $this->graphNodeFromValue($value))
+                    : null;
 
                 if ($this->captureMetadata) {
                     $this->captureSinglePairMetadata($scalar, $startLine, $startCol, $valueLine, $valueColumn);
+                }
+                if ($this->captureGraph) {
+                    $this->lastGraphNode = new MappingNode([
+                        [
+                            new ScalarNode($scalar),
+                            $valueGraph ?? new ScalarNode(null),
+                        ],
+                    ]);
                 }
 
                 return [$scalar => $value];
@@ -502,7 +522,15 @@ trait ScalarScannerTrait
         }
 
         if ($scalar === '' && $emptyIsNull) {
+            if ($this->captureGraph) {
+                $this->lastGraphNode = new ScalarNode(null, sourceValue: $scalar);
+            }
+
             return null;
+        }
+
+        if ($this->captureGraph) {
+            $this->lastGraphNode = new ScalarNode($scalar, sourceValue: $scalar);
         }
 
         return $scalar;

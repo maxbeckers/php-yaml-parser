@@ -1,0 +1,68 @@
+<?php
+
+namespace MaxBeckers\YamlParser\Tests\Support;
+
+use MaxBeckers\YamlParser\Attribute\YamlIgnore;
+
+final class BackedHookEntity
+{
+    public static int $calls = 0;
+
+    public string $value = 'stored' {
+        get {
+            self::$calls++;
+
+            return $this->value;
+        }
+    }
+}
+
+final class VirtualHookEntity
+{
+    public static int $calls = 0;
+
+    public string $value {
+        get {
+            self::$calls++;
+
+            return 'virtual';
+        }
+    }
+}
+
+final class SetHookEntity
+{
+    public string $value = 'stored' {
+        set {
+            $this->value = $value;
+        }
+    }
+}
+
+#[\AllowDynamicProperties]
+final class IgnoredHookEntity
+{
+    public static int $calls = 0;
+
+    #[YamlIgnore]
+    public string $backed = 'secret' {
+        get {
+            self::$calls++;
+
+            return $this->backed;
+        }
+    }
+
+    #[YamlIgnore]
+    public string $virtual {
+        get {
+            self::$calls++;
+
+            return 'secret';
+        }
+    }
+
+    public string $visible = 'visible';
+    private string $private = 'private';
+    protected string $protected = 'protected';
+}

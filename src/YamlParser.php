@@ -5,6 +5,7 @@ namespace MaxBeckers\YamlParser;
 use MaxBeckers\YamlParser\Config\ParsingConfig;
 use MaxBeckers\YamlParser\Parser\ScanParser;
 use MaxBeckers\YamlParser\Metadata\MetadataProvider;
+use MaxBeckers\YamlParser\Node\StreamNode;
 use MaxBeckers\YamlParser\Tag\TagRegistry;
 
 final class YamlParser
@@ -15,6 +16,8 @@ final class YamlParser
     /** @var array<string, int> */
     private array $lastMetadataAnchorCounts = [];
     private mixed $lastMetadataValue = null;
+    private mixed $lastMetadataPublicValue = null;
+    private ?string $lastMetadataFingerprint = null;
 
     public function __construct(
         bool $preferPlainArrays = false,
@@ -33,6 +36,25 @@ final class YamlParser
     public function parsePlainArray(string $yaml, bool $stripWrapperOnSingleItem = true): mixed
     {
         return $this->parseWithArrayPreference($yaml, $stripWrapperOnSingleItem, true);
+    }
+
+    public function parseGraph(string $yaml): StreamNode
+    {
+        $scanParser = new ScanParser(
+            $yaml,
+            maxDepth: $this->config->maxDepth,
+            strictMode: $this->config->strictMode,
+            preferPlainArrays: true,
+            captureGraph: true,
+        );
+        $scanParser->parseDocuments();
+
+        return $scanParser->getGraphStream();
+    }
+
+    public function parseFileGraph(string $filename): StreamNode
+    {
+        return $this->parseGraph($this->getFileContents($filename));
     }
 
     private function parseWithArrayPreference(string $yaml, bool $stripWrapperOnSingleItem, bool $preferPlainArrays): mixed
@@ -55,7 +77,13 @@ final class YamlParser
 
         $serialized = $this->unwrapSingleDocumentIfNeeded($serialized, $stripWrapperOnSingleItem);
 
-        return $wantsPlainArrays ? $serialized : $this->wrapArrayResult($serialized);
+        $result = $wantsPlainArrays ? $serialized : $this->wrapArrayResult($serialized);
+        if ($this->config->preserveMetadata) {
+            $this->lastMetadataPublicValue = $result;
+            $this->lastMetadataFingerprint = MetadataProvider::fingerprint($result);
+        }
+
+        return $result;
     }
 
     private function unwrapSingleDocumentIfNeeded(mixed $serialized, bool $stripWrapperOnSingleItem): mixed
@@ -207,6 +235,9 @@ final class YamlParser
             $stripWrapperOnSingleItem,
             $this->unwrapSingleDocumentIfNeeded($this->lastMetadataValue, $stripWrapperOnSingleItem),
             $this->lastMetadataAnchorCounts,
+            $this->lastMetadataPublicValue,
+            true,
+            $this->lastMetadataFingerprint,
         );
     }
 
